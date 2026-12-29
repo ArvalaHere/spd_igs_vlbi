@@ -1,99 +1,139 @@
-module read_spd
-  use, intrinsic :: iso_fortran_env, only: dp => real64
+module spd_reader
+  use iso_fortran_env, only: real64, error_unit
   implicit none
   private
-  public :: spd_data, read_spd_file
+  public :: spd_data, read_spd
 
   type :: spd_data
-     integer :: nD = 0, nS = 0, nE = 0, nA = 0, nT = 0
-     real(dp),          allocatable :: D(:,:)       ! sta elev_idx az_idx SPD1 SPD2
-     real(dp),          allocatable :: S(:,:)       ! id + 7 numbers
-     character(len=16), allocatable :: station(:)   ! station names
-     real(dp),          allocatable :: E(:,:)       ! elevation table (index, value)
-     real(dp),          allocatable :: A(:,:)       ! azimuth table   (index, value)
-     character(len=32), allocatable :: T(:)         ! time strings
-  end type spd_data
+     integer :: nsta = 0, nel = 0, naz = 0, nfreq = 0
+     integer :: year = 0, month = 0, day = 0
+     real(real64) :: sod_tai = 0.0_real64
+     real(real64) :: tai_minus_utc = 0.0_real64
+     character(len=32) :: component1 = ''
+     character(len=32) :: component2 = ''
+     character(len=8), allocatable :: station(:)
+     real(real64), allocatable :: xyz(:,:)       ! (3,nsta), metres
+     real(real64), allocatable :: elevation(:)    ! degrees
+     real(real64), allocatable :: azimuth(:)      ! degrees
+     real(real64), allocatable :: delay(:,:,:,:)  ! (ncomponent,nsta,nel,naz), seconds
+  end type
 
 contains
 
-  subroutine read_spd_file(filename, spd, ierr)
-    character(len=*), intent(in)  :: filename
-    type(spd_data),   intent(out) :: spd
-    integer,          intent(out) :: ierr
+  subroutine read_spd(filename, data)
+    character(len=*), intent(in) :: filename
+    type(spd_data), intent(out) :: data
+    character(len=2048) :: line
+    character(len=32) :: word1
+    integer :: u, ios, ncomp, nmeta, nM
+    integer :: is, ie, ia, idx
+    real(real64) :: a, b, c, val1, val2
+    logical :: got_n, got_t
 
-    character(len=512) :: line
-    character(len=16)  :: name_tmp
-    real(dp) :: tmp2(2), tmp5(5), tmp7(7), sid
-    integer  :: u, ios
-    integer  :: nD, nS, nE, nA, nT       ! counts
-    integer  :: iD, iS, iE, iA, iT       ! fill positions
+    open(newunit=u,file=filename,status='old',action='read',iostat=ios)
+    if (ios /= 0) call die('Cannot open SPD file: '//trim(filename))
 
-    ierr = 0
-    open(newunit=u, file=filename, status='old', action='read', iostat=ios)
-    if (ios /= 0) then
-       ierr = 1
-       return
-    end if
+    got_n = .false.
+    got_t = .false.
+    ncomp = 0
 
-    ! Count lines per record type
-    nD = 0; nS = 0; nE = 0; nA = 0; nT = 0
+    ! obtain dimensions and component names.
     do
-       read(u, '(a)', iostat=ios) line
+       read(u,'(A)',iostat=ios) line
        if (ios /= 0) exit
-       line = adjustl(line)
-       select case (line(1:1))
-       case ('D'); nD = nD + 1
-       case ('S'); nS = nS + 1
-       case ('E'); nE = nE + 1
-       case ('A'); nA = nA + 1
-       case ('T'); nT = nT + 1
-       end select
+       if (index(line,'N ') == 1) then
+          read(line,*,iostat=ios) word1, nmeta, nM, data%nsta, data%nel, data%naz, data%nfreq
+          if (ios == 0) got_n = .true.
+       else if (index(line,'U ') == 1) then
+          read(line,*,iostat=ios) word1, data%component1, data%component2
+          if (ios == 0) ncomp = 2
+       end if
     end do
 
-    allocate(spd%D(nD,5), spd%S(nS,8), spd%station(nS))
-    allocate(spd%E(nE,2), spd%A(nA,2), spd%T(nT))
+    if (.not. got_n) call die('SPD N-record was not found or could not be parsed.')
+    if (data%nsta <= 0 .or. data%nel <= 0 .or. data%naz <= 0) &
+         call die('Invalid dimensions in SPD N-record.')
+    if (ncomp == 0) call die('SPD U-record was not found; component layout is unknown.')
 
-    ! Read values
+    allocate(data%station(data%nsta), data%xyz(3,data%nsta))
+    allocate(data%elevation(data%nel), data%azimuth(data%naz))
+    allocate(data%delay(ncomp,data%nsta,data%nel,data%naz))
+    data%xyz = 0.0_real64
+    data%elevation = 0.0_real64
+    data%azimuth = 0.0_real64
+    data%delay = 0.0_real64
+
     rewind(u)
-    iD = 0; iS = 0; iE = 0; iA = 0; iT = 0
     do
-       read(u, '(a)', iostat=ios) line
+       read(u,'(A)',iostat=ios) line
        if (ios /= 0) exit
-       line = adjustl(line)
+       if (len_trim(line) == 0) cycle
 
        select case (line(1:1))
-       case ('D')
-          read(line(2:), *, iostat=ios) tmp5
-          if (ios == 0) then
-             iD = iD + 1;  spd%D(iD,:) = tmp5
-          end if
+       case ('T')
+          ! T YYYY.MM.DD-HH:MM:SS.ssss TAI_minus_UTC
+          read(line(2:),*,iostat=ios) word1, data%tai_minus_utc
+          if (ios == 0) call parse_spd_epoch(trim(word1),data)
+          got_t = (ios == 0)
        case ('S')
-          read(line(2:), *, iostat=ios) sid, name_tmp, tmp7
-          if (ios == 0) then
-             iS = iS + 1
-             spd%station(iS) = name_tmp
-             spd%S(iS,1)     = sid
-             spd%S(iS,2:8)   = tmp7
+          read(line,*,iostat=ios) word1, idx, data%station(1), a, b, c
+          if (ios == 0 .and. idx >= 1 .and. idx <= data%nsta) then
+             ! Re-read the station identifier and XYZ into the indexed row.
+             read(line,*,iostat=ios) word1, idx, data%station(idx), &
+                  data%xyz(1,idx), data%xyz(2,idx), data%xyz(3,idx)
           end if
        case ('E')
-          read(line(2:), *, iostat=ios) tmp2
-          if (ios == 0) then
-             iE = iE + 1;  spd%E(iE,:) = tmp2
-          end if
+          read(line,*,iostat=ios) word1, idx, a
+          if (ios == 0 .and. idx >= 1 .and. idx <= data%nel) data%elevation(idx)=a
        case ('A')
-          read(line(2:), *, iostat=ios) tmp2
+          read(line,*,iostat=ios) word1, idx, a
+          if (ios == 0 .and. idx >= 1 .and. idx <= data%naz) data%azimuth(idx)=a
+       case ('D')
+          read(line,*,iostat=ios) word1, is, ie, ia, val1, val2
           if (ios == 0) then
-             iA = iA + 1;  spd%A(iA,:) = tmp2
+             if (is < 1 .or. is > data%nsta .or. ie < 1 .or. ie > data%nel .or. &
+                 ia < 1 .or. ia > data%naz) call die('D-record index outside declared dimensions.')
+             data%delay(1,is,ie,ia)=val1
+             data%delay(2,is,ie,ia)=val2
           end if
-       case ('T')
-          iT = iT + 1
-          spd%T(iT) = adjustl(line(2:))
+       case default
+          cycle
        end select
     end do
     close(u)
 
-    ! Counts of rows that were actually valid
-    spd%nD = iD; spd%nS = iS; spd%nE = iE; spd%nA = iA; spd%nT = iT
-  end subroutine read_spd_file
+    if (.not. got_t) call die('SPD T-record was not found or could not be parsed.')
+    if (any(data%station == '')) call die('At least one station record is missing.')
+    if (any(data%elevation == 0.0_real64)) call die('At least one elevation record is missing.')
+    if (any(data%azimuth == 0.0_real64)) then
+    end if
+  end subroutine read_spd
 
-end module read_spd
+  subroutine parse_spd_epoch(text,data)
+    character(len=*), intent(in) :: text
+    type(spd_data), intent(inout) :: data
+    integer :: ios, hh, mm
+    real(real64) :: ss
+    if (len_trim(text) < 21) call die('Invalid SPD epoch: '//trim(text))
+    read(text(1:4),*,iostat=ios) data%year
+    if (ios /= 0) call die('Cannot parse SPD year.')
+    read(text(6:7),*,iostat=ios) data%month
+    if (ios /= 0) call die('Cannot parse SPD month.')
+    read(text(9:10),*,iostat=ios) data%day
+    if (ios /= 0) call die('Cannot parse SPD day.')
+    read(text(12:13),*,iostat=ios) hh
+    if (ios /= 0) call die('Cannot parse SPD hour.')
+    read(text(15:16),*,iostat=ios) mm
+    if (ios /= 0) call die('Cannot parse SPD minute.')
+    read(text(18:),*,iostat=ios) ss
+    if (ios /= 0) call die('Cannot parse SPD seconds.')
+    data%sod_tai = real(hh*3600+mm*60,real64)+ss
+  end subroutine parse_spd_epoch
+
+  subroutine die(message)
+    character(len=*), intent(in) :: message
+    write(error_unit,'(A)') 'read_spd: ERROR: '//trim(message)
+    error stop 1
+  end subroutine die
+
+end module spd_reader
